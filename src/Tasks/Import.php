@@ -207,9 +207,12 @@ class Import extends BuildTask
 
         // clean up
         $presentationIDs = Presentation::get()->columnUnique();
-        $mediaToDelete = PresentationMedia::get()->filter(['PresentationID:not'=>$presentationIDs])->limit(5000);
+        // Filtering against an empty set throws, and without presentations there is nothing to compare with
+        $mediaToDelete = $presentationIDs
+            ? PresentationMedia::get()->filter(['PresentationID:not' => $presentationIDs])->limit(5000)
+            : null;
 
-        if( $mediaToDelete->exists() ){
+        if( $mediaToDelete && $mediaToDelete->exists() ){
             $total =  $mediaToDelete->Count();
             $i = 1;
             /** @var PresentationMedia $media */
@@ -384,10 +387,39 @@ class Import extends BuildTask
                     self::log("Unconfigured value {$from}", self::ERROR);
                 }
                 if(is_string($value) || is_int($value) || is_bool($value) ){
-                    $object->{$to} = (string) $value;
+                    $object->{$to} = self::cast_value($object, $to, $value);
                 }
             }
         }
+    }
+
+    /**
+     * Cast a feed value to the type of the database field. Silverstripe 6 validates field types on write, so for
+     * example a boolean false from the feed can no longer be stored as an empty string in an Int field.
+     *
+     * @param Presentation $object
+     * @param string $field
+     * @param string|int|bool $value
+     * @return string|int|null
+     */
+    private static function cast_value($object, $field, $value)
+    {
+        $spec = (string) DataObject::getSchema()->fieldSpec($object, $field);
+
+        if (stripos($spec, 'Int') === 0 || stripos($spec, 'Boolean') === 0) {
+            return (int) $value;
+        }
+
+        $value = (string) $value;
+        if (stripos($spec, 'DBDatetime') === 0 && trim($value) === '') {
+            return null;
+        }
+
+        if (preg_match('/^Varchar(?:\((\d+)\))?/i', $spec, $matches)) {
+            $value = mb_substr($value, 0, (int) ($matches[1] ?? 255));
+        }
+
+        return $value;
     }
 
     /**
@@ -428,8 +460,21 @@ class Import extends BuildTask
         self::log('Store: ' . $fileName, self::NOTICE);
 
         /** @var PresentationMedia $media */
-        $media = $presentation->Media()->find('Name', $fileName);
+        // Match on the hash: the asset store can rename a file to "<hash>-v2.jpg"
+        $media = $presentation->Media()->filter('Name:StartsWith', $hash)->first();
         $changed = false;
+
+        if ($media && !$media->exists()) {
+            // The record is there, but the file is gone from the asset store
+            try {
+                $media->downloadImageTo($url, $fileName, $folderPath);
+                $changed = true;
+                self::log("[PresentationMedia][Restored] {$fileName}", self::SUCCESS);
+            } catch (GuzzleException | Exception $e) {
+                self::log("[PresentationMedia][Download] {$e->getMessage()}", self::ERROR);
+            }
+        }
+
         if (!$media) {
             $media = PresentationMedia::create();
 

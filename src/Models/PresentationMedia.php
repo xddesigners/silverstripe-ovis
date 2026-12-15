@@ -7,6 +7,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Exception\GuzzleException;
 use SilverStripe\AssetAdmin\Controller\AssetAdmin;
 use SilverStripe\AssetAdmin\Forms\UploadField;
+use SilverStripe\Assets\File;
 use SilverStripe\Assets\Folder;
 use SilverStripe\Assets\Image;
 use SilverStripe\Control\Controller;
@@ -116,23 +117,33 @@ class PresentationMedia extends Image
      */
     public function purgeCompletely()
     {
+        // A presentation that was removed and imported again stores its photos on the same path. Then the file
+        // belongs to the new record, so only remove the database rows. Archiving would delete the file as well.
+        $filename = $this->FileFilename;
+        if ($filename && File::get()->filter('FileFilename', $filename)->exclude('ID', $this->ID)->exists()) {
+            $this->purgeRows(['', '_' . Versioned::LIVE, '_Versions']);
+
+            return;
+        }
+
         $this->deleteFile();
 
         if ($this->hasExtension(Versioned::class)) {
             // Removes the Live + Draft (Stage) records ...
             $this->doArchive();
             // ... then drop the version history doArchive() leaves behind.
-            $this->purgeVersions();
+            $this->purgeRows(['_Versions']);
         } else {
             $this->delete();
         }
     }
 
     /**
-     * Delete every *_Versions row for this record across the whole table ancestry
-     * (Ovis_PresentationMedia, Image, File).
+     * Delete the rows of this record across the whole table ancestry (Ovis_PresentationMedia, Image, File)
+     *
+     * @param string[] $suffixes table suffixes: '' for draft, '_Live' and '_Versions'
      */
-    protected function purgeVersions()
+    protected function purgeRows(array $suffixes)
     {
         if (!$id = (int) $this->ID) {
             return;
@@ -141,9 +152,12 @@ class PresentationMedia extends Image
         $tableList = array_map('strtolower', DB::table_list());
         $schema = DataObject::getSchema();
         foreach (ClassInfo::ancestry($this, true) as $class) {
-            $versionsTable = $schema->tableName($class) . '_Versions';
-            if (in_array(strtolower($versionsTable), $tableList, true)) {
-                DB::prepared_query("DELETE FROM \"{$versionsTable}\" WHERE \"RecordID\" = ?", [$id]);
+            foreach ($suffixes as $suffix) {
+                $table = $schema->tableName($class) . $suffix;
+                $column = $suffix === '_Versions' ? 'RecordID' : 'ID';
+                if (in_array(strtolower($table), $tableList, true)) {
+                    DB::prepared_query("DELETE FROM \"{$table}\" WHERE \"{$column}\" = ?", [$id]);
+                }
             }
         }
     }
